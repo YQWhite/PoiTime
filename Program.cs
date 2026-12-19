@@ -3,7 +3,6 @@ using System.IO;
 using System.Text.Json;
 using System.Collections.Generic;
 using System.Windows.Forms;
-using System.Timers;
 using Microsoft.Win32;
 using System.Drawing;         // 用于托盘图标
 using NAudio.Wave;            // 用于音频播放
@@ -14,43 +13,9 @@ using System.Security.Principal;
 using System.Net.Http;
 using System.Threading.Tasks;
 using System.Linq;
-using System.Runtime.Remoting.Metadata.W3cXsd2001;
-using System.Runtime.Remoting.Contexts;
 
 namespace ReportTimePlayer
 {
-    // 全局配置类：存储当前舰娘ID（应用根目录下的 config.json）
-    public class Config
-    {
-        public string id { get; set; }
-        public bool randomVoices { get; set; } // 新增随机语音包配置项
-    }
-
-    // 单条报时语音配置，包含报时的小时、分钟和对应的文件名
-    public class VoiceAnnouncement
-    {
-        public int hour { get; set; }
-        public int minute { get; set; }
-        public string fileName { get; set; }
-    }
-
-    // 新增：特殊语音配置，包含指定日期和对应文件名
-    public class SpecialAnnouncement
-    {
-        public string date { get; set; }
-        public string fileName { get; set; }
-    }
-
-    // 舰娘语音文件夹的配置，增加了 name 属性用于存储舰娘名字，同时增加 special 项
-    public class VoiceFolderConfig
-    {
-        public int voiceCount { get; set; }
-        public string name { get; set; }      // 舰娘名字
-        public List<VoiceAnnouncement> voices { get; set; }
-        // 新增 special 项，兼容旧版配置（若不存在 special 则为 null）
-        public SpecialAnnouncement special { get; set; }
-    }
-
     // 自定义 ApplicationContext，无前台窗口，使用托盘图标
     public class ReportTimeContext : ApplicationContext
     {
@@ -78,55 +43,24 @@ namespace ReportTimePlayer
                 throw;
             }
         }
-        private System.Timers.Timer timer;
-        private string voiceFolder;
+        private System.Windows.Forms.Timer timer;
+        private readonly VoiceLibrary library = new VoiceLibrary(AppDomain.CurrentDomain.BaseDirectory);
+        private AnnouncementScheduler scheduler;
+        private bool randomMode;
         private string currentId = "144";
         private NotifyIcon notifyIcon;
         private readonly string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
         private VoiceFolderConfig voiceFolderConfig;
-        // 用于记录每个报时语音上次播放时间，避免一分钟内重复播放
-        private Dictionary<string, DateTime> lastPlayedAnnouncements = new Dictionary<string, DateTime>();
         public async Task CheckAndDownloadVoicePackage(string newId)
         {
-            string targetFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "voices", newId);
-            string configPath = Path.Combine(targetFolder, "config.json");
-
-            if (!Directory.Exists(targetFolder) || !File.Exists(configPath))
-            {
-                try
-                {
-                    // 使用 Windows Forms 的方式获取 UI 同步上下文
-                    var uiContext = SynchronizationContext.Current;
-                    string shipName = "";
-
-                    // 在主线程执行输入对话框
-                    await Task.Run(() =>
-                    {
-                        var resetEvent = new ManualResetEvent(false);
-                        uiContext.Post(_ =>
-                        {
-                            shipName = Interaction.InputBox("请输入舰娘名称：", "语音包名称", "未知舰娘");
-                            resetEvent.Set();
-                        }, null);
-                        resetEvent.WaitOne();
-                    });
-
-                    if (string.IsNullOrWhiteSpace(shipName))
-                    {
-                        throw new OperationCanceledException("用户取消了名称输入");
-                    }
-                    MessageBox.Show($"语音包配置文件缺失,正在下载完整语音包", "PoiTime!", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    await DownloadVoiceFiles(newId, targetFolder);
-                    CreateConfigFile(newId, targetFolder, shipName);
-                    MessageBox.Show($"下载完成", "PoiTime!", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"下载失败 {ex.Message}", "PoiTime!", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    Directory.Delete(targetFolder, true); // 清理失败下载
-                    await CheckAndDownloadVoicePackage("144");
-                }
-            }
+            VoiceLibrary.ValidateId(newId);
+            string targetFolder = Path.Combine(library.Root, "voices", newId);
+            if (File.Exists(Path.Combine(targetFolder, "config.json"))) return;
+            string shipName = Interaction.InputBox("请输入舰娘名称：", "语音包名称", "未知舰娘");
+            if (string.IsNullOrWhiteSpace(shipName)) throw new OperationCanceledException("用户取消了名称输入");
+            MessageBox.Show("语音包配置文件缺失，正在下载完整语音包", "PoiTime!");
+            await DownloadVoiceFiles(newId, targetFolder);
+            CreateConfigFile(newId, targetFolder, shipName);
         }
         private async Task DownloadVoiceFiles(string shipId, string targetFolder)
         {
@@ -189,19 +123,18 @@ namespace ReportTimePlayer
             string configJson = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(Path.Combine(targetFolder, "config.json"), configJson);
         }
-        public ReportTimeContext()
+        public ReportTimeContext(bool registerAutoRun = true)
         {
             InitializeTrayIcon();
             LoadGlobalConfig();
-            SetAutoRun();
+            if (registerAutoRun) SetAutoRun();
 
             // 新增：检测并播放特殊语音（仅在指定日期首次运行时播放）
             CheckAndPlaySpecialAnnouncement();
 
             // 定时器每 1000 毫秒检测一次系统时间
-            timer = new System.Timers.Timer(1000);
-            timer.Elapsed += Timer_Elapsed;
-            timer.AutoReset = true;
+            timer = new System.Windows.Forms.Timer { Interval = 1000 };
+            timer.Tick += Timer_Elapsed;
             timer.Start();
         }
 
@@ -300,103 +233,45 @@ namespace ReportTimePlayer
         /// 加载全局配置（config.json），确定当前舰娘ID并更新语音文件夹路径，
         /// 同时加载该文件夹内的舰娘语音配置（包括name与 special 项）
         /// </summary>
-        private void LoadGlobalConfig()
+        private bool LoadGlobalConfig()
         {
             try
             {
-                if (File.Exists(configPath))
-                {
-                    string json = File.ReadAllText(configPath);
-                    Config config = JsonSerializer.Deserialize<Config>(json);
-                    if (config != null)
-                    {
-                        // 新增随机语音包逻辑
-                        if (config.randomVoices)
-                        {
-                            var availableIds = GetAvailableVoicePackIds();
-                            if (availableIds.Count > 0)
-                            {
-                                currentId = availableIds[new Random().Next(availableIds.Count)];
-                            }
-                        }
-                        else if (!string.IsNullOrWhiteSpace(config.id))
-                        {
-                            currentId = config.id;
-                        }
-                    }
-                }
-                else
-                {
-                    Config defaultConfig = new Config { id = currentId, randomVoices = false };
-                    File.WriteAllText(configPath, JsonSerializer.Serialize(defaultConfig));
-                }
+                var config = library.LoadConfig();
+                var packs = library.LoadPacks(message =>
+                    notifyIcon.ShowBalloonTip(3000, "语音配置错误", message, ToolTipIcon.Warning));
+                if (scheduler == null) scheduler = new AnnouncementScheduler(config, packs);
+                else scheduler.Reload(config, packs);
+                randomMode = config.randomVoices;
+                scheduler.SelectForHour(DateTime.Now);
+                UpdateCurrentPack();
+                if (scheduler.CurrentPack == null)
+                    notifyIcon.ShowBalloonTip(3000, "语音配置缺失",
+                        "当前时段没有可用语音包，请下载语音包或重载配置。", ToolTipIcon.Warning);
+                return true;
             }
             catch (Exception ex)
             {
-                notifyIcon.ShowBalloonTip(3000, "配置错误", "读取全局 config.json 出错：" + ex.Message, ToolTipIcon.Error);
-            }
-
-
-            // 更新语音文件夹路径：程序根目录下的 voices\<id>
-            voiceFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "voices", currentId);
-
-            // 加载舰娘语音配置
-            LoadVoiceFolderConfig();
-
-            // 如果读取到了舰娘名字，则显示舰娘名字；否则显示当前ID
-            bool randomMode = File.ReadAllText(configPath).Contains("\"randomVoices\": true");
-            string suffix = randomMode ? "（随机模式）" : "";
-            
-            if (voiceFolderConfig != null && !string.IsNullOrEmpty(voiceFolderConfig.name))
-            {
-                notifyIcon.Text = $"PoiTime! (当前语音包：{voiceFolderConfig.name}{suffix})";
-            }
-            else
-            {
-                notifyIcon.Text = $"PoiTime! (当前ID：{currentId}{suffix})";
+                notifyIcon.ShowBalloonTip(3000, "配置错误", "读取配置出错：" + ex.Message, ToolTipIcon.Error);
+                return false;
             }
         }
+
+        private void UpdateCurrentPack()
+        {
+            var pack = scheduler?.CurrentPack;
+            voiceFolderConfig = pack?.Config;
+            currentId = pack?.Id ?? "无可用语音包";
+            string suffix = randomMode ? "（每小时随机）" : "";
+            string name = voiceFolderConfig?.name ?? currentId;
+            int maxNameLength = 63 - "PoiTime! ()".Length - suffix.Length;
+            if (name.Length > maxNameLength) name = name.Substring(0, maxNameLength);
+            notifyIcon.Text = $"PoiTime! ({name}{suffix})";
+        }
+
         private List<string> GetAvailableVoicePackIds()
         {
-            var ids = new List<string>();
-            string voicesRoot = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "voices");
-    
-            if (Directory.Exists(voicesRoot))
-            {
-                foreach (var dir in Directory.GetDirectories(voicesRoot))
-                {
-                    string configPath = Path.Combine(dir, "config.json");
-                    if (File.Exists(configPath))
-                    {
-                        ids.Add(Path.GetFileName(dir));
-                    }
-                }
-            }
-            return ids;
-}
-
-        /// <summary>
-        /// 从舰娘语音文件夹下加载 config.json（包含语音配置、舰娘名字以及 special 项）
-        /// </summary>
-        private void LoadVoiceFolderConfig()
-        {
-            string voiceConfigPath = Path.Combine(voiceFolder, "config.json");
-            if (File.Exists(voiceConfigPath))
-            {
-                try
-                {
-                    string voiceJson = File.ReadAllText(voiceConfigPath);
-                    voiceFolderConfig = JsonSerializer.Deserialize<VoiceFolderConfig>(voiceJson);
-                }
-                catch (Exception ex)
-                {
-                    notifyIcon.ShowBalloonTip(3000, "语音配置错误", "读取语音 config.json 出错：" + ex.Message, ToolTipIcon.Error);
-                }
-            }
-            else
-            {
-                notifyIcon.ShowBalloonTip(3000, "语音配置缺失", $"未找到 {voiceConfigPath}", ToolTipIcon.Warning);
-            }
+            return library.LoadPacks().Where(p => p.Config.voices.Count > 0).Select(p => p.Id).ToList();
         }
 
         /// <summary>
@@ -405,10 +280,9 @@ namespace ReportTimePlayer
         /// </summary>
         private void ReloadAllConfig()
         {
-            LoadGlobalConfig();
+            if (!LoadGlobalConfig()) return;
             string shipName = voiceFolderConfig?.name ?? currentId;
-            string modeInfo = File.ReadAllText(configPath).Contains("\"randomVoices\": true") 
-                ? "（随机模式）" : "";
+            string modeInfo = randomMode ? "（每小时随机）" : "";
             MessageBox.Show($"成功加载{shipName}语音包{modeInfo}", "PoiTime!"); 
             notifyIcon.ShowBalloonTip(2000, "重载配置", $"成功加载{shipName}语音包", ToolTipIcon.Info);
         }
@@ -419,11 +293,6 @@ namespace ReportTimePlayer
         private async void ChangeId()
         {
             var voicePacks = GetAvailableVoicePacks();
-            if (voicePacks.Count == 0)
-            {
-                MessageBox.Show("未找到本地语音包，请手动输入ID下载", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
 
             using (var selector = new VoicePackSelector(voicePacks, this))
             {
@@ -482,12 +351,11 @@ namespace ReportTimePlayer
                 
                 if (isRandomMode)
                 {
-                    var availableIds = GetAvailableVoicePackIds();
-                    newId = availableIds[new Random().Next(availableIds.Count)];
+                    if (GetAvailableVoicePackIds().Count == 0)
+                        throw new InvalidOperationException("请先下载至少一个可用语音包。");
                 }
+                else await CheckAndDownloadVoicePackage(newId);
 
-                await CheckAndDownloadVoicePackage(newId);
-                
                 Config newConfig = new Config 
                 { 
                     id = isRandomMode ? "" : newId,  // 随机模式时清空ID
@@ -513,7 +381,8 @@ namespace ReportTimePlayer
             {
                 string exePath = Application.ExecutablePath;
                 RegistryKey rk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true);
-                rk.SetValue("ReportTimePlayer", exePath);
+                rk.SetValue("ReportTimePlayer", "\"" + exePath + "\"");
+                rk.Dispose();
             }
             catch (Exception ex)
             {
@@ -524,136 +393,50 @@ namespace ReportTimePlayer
         /// <summary>
         /// 定时器事件处理，每秒检测系统时间，根据舰娘语音配置在指定时间播放对应语音
         /// </summary>
-        private void Timer_Elapsed(object sender, ElapsedEventArgs e)
+        private void Timer_Elapsed(object sender, EventArgs e)
         {
-            DateTime now = DateTime.Now;
-            if (voiceFolderConfig != null && voiceFolderConfig.voices != null)
+            if (scheduler == null) return;
+            string filePath = scheduler.TakeDueVoice(DateTime.Now);
+            UpdateCurrentPack();
+            if (filePath != null) PlayFile(filePath);
+        }
+
+        private void PlayFile(string filePath)
+        {
+            Mp3FileReader reader = null;
+            WaveOutEvent output = null;
+            try
             {
-                foreach (var announcement in voiceFolderConfig.voices)
+                reader = new Mp3FileReader(filePath);
+                output = new WaveOutEvent();
+                var ownedReader = reader;
+                var ownedOutput = output;
+                output.PlaybackStopped += (s, e) =>
                 {
-                    // 判断当前时间是否与配置匹配（小时、分钟和秒数容错判断）
-                    if (announcement.hour == now.Hour && announcement.minute == now.Minute && now.Second < 2)
-                    {
-                        // 用 "HH:mm" 作为键，避免同一分钟内重复播放
-                        string key = $"{announcement.hour:D2}:{announcement.minute:D2}";
-                        if (!lastPlayedAnnouncements.ContainsKey(key) || lastPlayedAnnouncements[key].Minute != now.Minute)
-                        {
-                            lastPlayedAnnouncements[key] = now;
-                            PlayVoiceAnnouncement(announcement);
-                        }
-                    }
-                }
+                    ownedOutput.Dispose();
+                    ownedReader.Dispose();
+                };
+                output.Init(reader);
+                output.Play();
+            }
+            catch (Exception ex)
+            {
+                output?.Dispose();
+                reader?.Dispose();
+                notifyIcon.ShowBalloonTip(3000, "播放错误", ex.Message, ToolTipIcon.Error);
             }
         }
 
-        /// <summary>
-        /// 根据传入的语音报时配置播放对应的 MP3 文件（用于整点报时）
-        /// </summary>
-        /// <param name="announcement">报时语音配置项</param>
-        private void PlayVoiceAnnouncement(VoiceAnnouncement announcement)
-        {
-            string filePath = Path.Combine(voiceFolder, announcement.fileName);
-            if (File.Exists(filePath))
-            {
-                try
-                {
-                    Mp3FileReader mp3Reader = new Mp3FileReader(filePath);
-                    WaveOutEvent waveOut = new WaveOutEvent();
-                    waveOut.Init(mp3Reader);
-                    waveOut.Play();
-                    // 播放完成后释放资源
-                    waveOut.PlaybackStopped += (s, eArgs) =>
-                    {
-                        waveOut.Dispose();
-                        mp3Reader.Dispose();
-                    };
-                }
-                catch (Exception ex)
-                {
-                    notifyIcon.ShowBalloonTip(3000, "播放错误", $"播放 {filePath} 时出错：{ex.Message}", ToolTipIcon.Error);
-                }
-            }
-            else
-            {
-                notifyIcon.ShowBalloonTip(3000, "文件未找到", $"未找到文件：{filePath}", ToolTipIcon.Warning);
-            }
-        }
-
-        /// <summary>
-        /// 新增：播放特殊语音，不使用 lastPlayedAnnouncements 逻辑
-        /// </summary>
-        /// <param name="fileName">特殊语音文件名</param>
-        private void PlaySpecialVoiceAnnouncement(string fileName)
-        {
-            string filePath = Path.Combine(voiceFolder, fileName);
-            if (File.Exists(filePath))
-            {
-                try
-                {
-                    Mp3FileReader mp3Reader = new Mp3FileReader(filePath);
-                    WaveOutEvent waveOut = new WaveOutEvent();
-                    waveOut.Init(mp3Reader);
-                    waveOut.Play();
-                    waveOut.PlaybackStopped += (s, eArgs) =>
-                    {
-                        waveOut.Dispose();
-                        mp3Reader.Dispose();
-                    };
-                }
-                catch (Exception ex)
-                {
-                    notifyIcon.ShowBalloonTip(3000, "播放错误", $"播放 {filePath} 时出错：{ex.Message}", ToolTipIcon.Error);
-                }
-            }
-            else
-            {
-                notifyIcon.ShowBalloonTip(3000, "文件未找到", $"未找到文件：{filePath}", ToolTipIcon.Warning);
-            }
-        }
-
-        /// <summary>
-        /// 检查 voiceFolderConfig.special，如果存在且日期为今天，
-        /// 则在首次运行时播放对应特殊语音，并记录已播放（避免重复播放）
-        /// </summary>
         private void CheckAndPlaySpecialAnnouncement()
         {
-            if (voiceFolderConfig != null && voiceFolderConfig.special != null &&
-                !string.IsNullOrWhiteSpace(voiceFolderConfig.special.date))
+            try
             {
-                // 尝试解析配置中的日期
-                if (DateTime.TryParse(voiceFolderConfig.special.date, out DateTime specialDate))
-                {
-                    if (specialDate.Date == DateTime.Today)
-                    {
-                        // 用一个标记文件记录是否已播放，保存在语音文件夹内
-                        string specialRecordPath = Path.Combine(voiceFolder, "lastSpecialPlayed.txt");
-                        bool alreadyPlayed = false;
-                        if (File.Exists(specialRecordPath))
-                        {
-                            try
-                            {
-                                string lastPlayed = File.ReadAllText(specialRecordPath);
-                                if (DateTime.TryParse(lastPlayed, out DateTime lastPlayedDate) &&
-                                    lastPlayedDate.Date == DateTime.Today)
-                                {
-                                    alreadyPlayed = true;
-                                }
-                            }
-                            catch { }
-                        }
-                        if (!alreadyPlayed)
-                        {
-                            // 播放特殊语音
-                            PlaySpecialVoiceAnnouncement(voiceFolderConfig.special.fileName);
-                            // 记录已播放日期
-                            try
-                            {
-                                File.WriteAllText(specialRecordPath, DateTime.Today.ToString("yyyy-MM-dd"));
-                            }
-                            catch { }
-                        }
-                    }
-                }
+                string file = SpecialVoice.TakeDueVoice(scheduler?.CurrentPack, DateTime.Today);
+                if (file != null) PlayFile(file);
+            }
+            catch (Exception ex)
+            {
+                notifyIcon.ShowBalloonTip(3000, "特殊语音错误", ex.Message, ToolTipIcon.Error);
             }
         }
 
@@ -734,7 +517,7 @@ namespace ReportTimePlayer
         {
             // 初始化控件
             this.Text = "选择语音包";
-            this.Size = new Size(400, 340);
+            this.Size = new Size(420, 390);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.Font = new Font("微软雅黑", 10);
     
@@ -762,7 +545,7 @@ namespace ReportTimePlayer
             // 随机模式复选框初始化
             chkRandomMode = new CheckBox
             {
-                Text = "随机模式",
+                Text = "每小时随机角色",
                 AutoSize = true,
                 Location = new Point(20, 270)
             };
@@ -776,35 +559,41 @@ namespace ReportTimePlayer
                 Font = new Font("微软雅黑", 9)
             };
             btnDownload.Click += BtnDownload_Click;
+
+            var confirm = new Button
+            {
+                Text = "确定", Size = new Size(100, 30), Location = new Point(280, 310)
+            };
+            confirm.Click += (sender, e) => ConfirmSelection();
+            this.AcceptButton = confirm;
     
             // 添加控件到窗体
             this.Controls.Add(listView);
             this.Controls.Add(chkRandomMode);
             this.Controls.Add(btnDownload);
+            this.Controls.Add(confirm);
         }
     
         private void ListView_MouseDoubleClick(object sender, MouseEventArgs e)
         {
-            if (listView.SelectedItems.Count > 0)
-            {
-                selectedId = listView.SelectedItems[0].Text;
-                
-                // 正确设置随机模式标识
-                if (chkRandomMode.Checked)
-                {
-                    selectedId = "RANDOM";
-                }
-                
-                this.DialogResult = DialogResult.OK;
-                this.Close();
-            }
+            ConfirmSelection();
+        }
+
+        private void ConfirmSelection()
+        {
+            if (!chkRandomMode.Checked && listView.SelectedItems.Count == 0) return;
+            selectedId = chkRandomMode.Checked ? "RANDOM" : listView.SelectedItems[0].Text;
+            this.DialogResult = DialogResult.OK;
+            this.Close();
         }
     
         private void BtnDownload_Click(object sender, EventArgs e)
         {
             string newId = Interaction.InputBox("请输入语音包ID：", "下载新语音包", "144");
             if (string.IsNullOrWhiteSpace(newId)) return;
-    
+            try { VoiceLibrary.ValidateId(newId); }
+            catch (ArgumentException ex) { MessageBox.Show(ex.Message, "无效 ID"); return; }
+
             string shipName = Interaction.InputBox("请输入语音包名称：", "语音包名称", "未知语音包");
             if (string.IsNullOrWhiteSpace(shipName)) return;
     

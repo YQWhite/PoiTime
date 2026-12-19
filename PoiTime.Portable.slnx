@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/PoiTime.Core/PoiTime.Core.csproj" />
+  <Project Path="src/PoiTime.Portable/PoiTime.Portable.csproj" />
+  <Project Path="tests/PoiTime.Tests/PoiTime.Tests.csproj" />
+</Solution>

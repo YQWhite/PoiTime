@@ -1,0 +1,10 @@
+[Unit]
+Description=PoiTime hourly voice announcements
+
+[Service]
+ExecStart="/absolute/path/PoiTime.Portable" --data-dir "/absolute/path/PoiTimeData" run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key><string>cn.yqwhite.poitime</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>/absolute/path/PoiTime.Portable</string>
+      <string>--data-dir</string>
+      <string>/absolute/path/PoiTimeData</string>
+      <string>run</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>StandardOutPath</key><string>/absolute/path/PoiTimeData/poitime.log</string>
+    <key>StandardErrorPath</key><string>/absolute/path/PoiTimeData/poitime-error.log</string>
+  </dict>
+</plist>
