@@ -2,11 +2,11 @@
 
 ![GitHub](https://img.shields.io/badge/Language-C%23-blue) 
 ![GitHub](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
-![GitHub](https://img.shields.io/badge/Version-1.2.0-green)
+![GitHub](https://img.shields.io/badge/Version-1.3.0-green)
 
 **请使用release版本，仓库代码更新不一定及时**
 
-当前源码新增**每小时随机角色**和 **macOS/Linux 命令行常驻版**，尚未发布。
+1.3.0 新增**每小时随机角色**和 **macOS/Linux 命令行常驻版**。
 Windows 托盘、自启、下载功能保留；跨平台版使用相同语音配置，支持下载、固定/随机模式和自动重载。
 构建、使用、平台差异与测试方法见 [多平台使用说明](docs/multiplatform.md)。
 
